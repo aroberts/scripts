@@ -11,14 +11,16 @@ usage() {
 Usage: git sweep [options]
 
 Delete local branches whose changes have landed on origin's default branch,
-whether by merge, rebase-merge, or squash-merge. Branches whose remote branch
-is gone but whose changes can't be found are listed and kept.
+whether by merge, rebase-merge, or squash-merge. When origin is on GitHub (via
+gh) or on a Gitea server tea is logged in to, a branch whose remote branch is
+gone has also landed if a PR merged into the default branch contains its tip.
+Branches whose remote branch is gone but whose changes can't be found are
+listed and kept.
 
 Options:
   -n, --dry-run       show what would be deleted without doing it
   -w, --worktrees     remove clean worktrees of landed branches, then delete them
-  --github            check merged PRs for branches whose remote is gone but
-                      whose changes weren't found (needs gh and a GitHub origin)
+  --no-forge          skip the merged-PR check on GitHub or Gitea
   --no-fetch          skip fetching origin first
   -h, --help          show this help
 EOF
@@ -29,6 +31,10 @@ die() {
   exit 1
 }
 
+warn() {
+  echo -e "${yellow}warning:${reset} $*" >&2
+}
+
 # report <color> <label> <branch> <detail>
 report() {
   printf "%b%-12s%b %s  %s\n" "$1" "$2" "$reset" "$3" "$4"
@@ -36,6 +42,57 @@ report() {
 
 run() {
   [ -n "$dryrun" ] || "$@"
+}
+
+# Sets $host and $slug (owner/repo) from remote URL $1. Returns 1 for a local
+# path or a URL without both.
+parse_remote() {
+  local rest authority
+  case "$1" in
+    *://*)
+      rest=${1#*://}
+      case "$rest" in */*) ;; *) return 1 ;; esac
+      authority=${rest%%/*}
+      host=${authority##*@}
+      host=${host%%:*}
+      slug=${rest#*/}
+      ;;
+    *:*)
+      authority=${1%%:*}
+      case "$authority" in */*) return 1 ;; esac
+      host=${authority##*@}
+      slug=${1#*:}
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  slug=${slug%/}
+  slug=${slug%.git}
+  [ -n "$host" ] && [ -n "$slug" ]
+}
+
+# Prints the name of the tea login whose URL or SSH host is $1, if any.
+tea_login() {
+  tea logins list -o json | jq -r --arg h "$1" '.[]
+    | select((.url | sub("^[a-z]+://"; "") | sub("[:/].*"; "")) == $h or .ssh_host == $h)
+    | .name' | head -n 1
+}
+
+# Prints the body of a Gitea API GET of path $1. Returns 0 on 200, 2 on 404,
+# and 1 with a warning otherwise.
+gitea_get() {
+  local headers status
+  headers=$(tea api -i -o "$tmpdir/body" --login "$login" "$1" 2>&1 >/dev/null) || true
+  status=${headers%%$'\n'*}
+  case "$status" in
+    *" 200 "*) cat "$tmpdir/body" ;;
+    *" 404 "*) return 2 ;;
+    *)
+      warn "tea api $1: ${status:-no response}"
+      return 1
+      ;;
+  esac
 }
 
 # Returns 0 and sets $reason if the changes on commit $1 are already on $base.
@@ -72,21 +129,29 @@ landed() {
   return 1
 }
 
-# Returns 0 and sets $reason if a merged PR from branch $1 contains commit $2.
+# Returns 0 and sets $reason if a PR from branch $1 merged into the default
+# branch contains commit $2. Matching any PR commit covers commits pushed from
+# elsewhere that were never fetched, which an ancestry check can't see.
 pr_landed() {
-  local branch=$1 tip=$2 prs number oid
+  case "$forge" in
+    github) github_pr_landed "$@" ;;
+    gitea) gitea_pr_landed "$@" ;;
+    *) return 1 ;;
+  esac
+}
 
-  if ! prs=$(gh pr list --repo "$slug" --head "$branch" --state merged \
-      --json number,headRefOid --jq '.[] | "\(.number) \(.headRefOid)"'); then
-    echo -e "${yellow}warning:${reset} gh pr list failed for $branch" >&2
+github_pr_landed() {
+  local branch=$1 tip=$2 prs number oids
+
+  if ! prs=$(gh pr list --repo "$slug" --head "$branch" --base "$default" --state merged \
+      --json number,headRefOid,commits \
+      --jq '.[] | "\(.number) \(.headRefOid) \([.commits[].oid] | join(" "))"'); then
+    warn "gh pr list failed for $branch"
     return 1
   fi
 
-  while read -r number oid; do
-    [ -n "$oid" ] || continue
-    # the PR head may be ahead of the local tip if commits were pushed from elsewhere
-    if [ "$oid" = "$tip" ] || { git cat-file -e "$oid^{commit}" 2>/dev/null &&
-        git merge-base --is-ancestor "$tip" "$oid"; }; then
+  while read -r number oids; do
+    if [[ " $oids " == *" $tip "* ]]; then
       reason="PR #$number merged"
       return 0
     fi
@@ -95,10 +160,32 @@ pr_landed() {
   return 1
 }
 
+# Gitea looks up only the latest PR for a base and head branch pair.
+gitea_pr_landed() {
+  local branch=$1 tip=$2 pr number page=1 commits oids
+
+  pr=$(gitea_get "/repos/$slug/pulls/$default/$branch") || return 1
+  [ "$(jq -r .merged <<<"$pr")" = true ] || return 1
+  number=$(jq -r .number <<<"$pr")
+
+  # page until an empty page, since the server may cap the page size below 50
+  while :; do
+    commits=$(gitea_get "/repos/$slug/pulls/$number/commits?limit=50&page=$page&verification=false&files=false") ||
+      return 1
+    oids=$(jq -r '.[].sha' <<<"$commits")
+    [ -n "$oids" ] || return 1
+    if grep -qxF "$tip" <<<"$oids"; then
+      reason="PR #$number merged"
+      return 0
+    fi
+    page=$((page + 1))
+  done
+}
+
 main() {
   dryrun=""
   worktrees=""
-  github=""
+  forge_check="true"
   fetch="true"
   remote="origin"
 
@@ -110,8 +197,8 @@ main() {
       -w|--worktrees)
         worktrees="true"
         ;;
-      --github)
-        github="true"
+      --no-forge)
+        forge_check=""
         ;;
       --no-fetch)
         fetch=""
@@ -132,18 +219,26 @@ main() {
   git rev-parse --git-dir >/dev/null 2>&1 || die "not in a git repo"
   url=$(git remote get-url "$remote" 2>/dev/null) || die "no remote named $remote"
 
-  # all --github checks run before anything is fetched or deleted
-  if [ -n "$github" ]; then
-    case "$url" in
-      *github.com[:/]*) ;;
-      *) die "--github needs $remote on github.com, but it's $url" ;;
-    esac
-    command -v gh >/dev/null || die "--github needs gh installed"
-    gh auth status --hostname github.com >/dev/null 2>&1 ||
-      die "--github needs gh logged in to github.com (gh auth login)"
-    slug=${url#*github.com[:/]}
-    slug=${slug%/}
-    slug=${slug%.git}
+  # forge checks run before anything is fetched or deleted. A host that is
+  # neither github.com nor a tea login gets no PR check.
+  forge=""
+  if [ -n "$forge_check" ] && parse_remote "$url"; then
+    if [ "$host" = github.com ]; then
+      command -v gh >/dev/null ||
+        die "the PR check on GitHub needs gh installed (--no-forge to skip it)"
+      gh auth status --hostname github.com >/dev/null 2>&1 ||
+        die "the PR check on GitHub needs gh logged in (gh auth login, or --no-forge to skip it)"
+      forge="github"
+    elif command -v tea >/dev/null && command -v jq >/dev/null; then
+      login=$(tea_login "$host")
+      if [ -n "$login" ]; then
+        tmpdir=$(mktemp -d)
+        trap 'rm -rf "$tmpdir"' EXIT
+        gitea_get /user >/dev/null ||
+          die "the PR check on Gitea can't reach $host as tea login $login (--no-forge to skip it)"
+        forge="gitea"
+      fi
+    fi
   fi
 
   if [ -n "$fetch" ]; then
@@ -166,15 +261,8 @@ main() {
   current=$(git symbolic-ref --quiet --short HEAD || true)
   main_worktree=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
 
-  # without --github, only hint at it where it could work
   hint=""
-  if [ -n "$github" ]; then
-    hint=" or in a merged PR"
-  else
-    case "$url" in
-      *github.com[:/]*) hint=" (--github checks merged PRs)" ;;
-    esac
-  fi
+  [ -z "$forge" ] || hint=" or in a merged PR"
 
   swept=0
   deleted_label="deleted"
@@ -188,7 +276,7 @@ main() {
 
     if landed "$tip"; then
       :
-    elif [ "$track" = gone ] && [ -n "$github" ] && pr_landed "$branch" "$tip"; then
+    elif [ "$track" = gone ] && pr_landed "$branch" "$tip"; then
       :
     else
       if [ "$track" = gone ]; then
