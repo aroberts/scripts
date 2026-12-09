@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Reattach Ghostty windows to the tmux sessions they showed before a reboot.
+#
+# Ghostty restores its windows with their terminal UUIDs but starts a fresh
+# shell in each one. ~/.tmux/scripts/ghostty-map.sh (config repo) records
+# uuid -> session from tmux hooks. This script starts tmux if needed, waits for
+# tmux-resurrect to finish restoring, and types `tat <session>` into each
+# restored terminal that sits at a shell prompt. Terminals running anything
+# else are left alone, so running it twice is harmless.
+#
+# usage: tmux-rehydrate [-n]
+#   -n  print the plan without starting tmux or typing anything
+
+set -euo pipefail
+
+HELPER="$HOME/.tmux/scripts/ghostty-map.sh"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/tmux-ghostty"
+MAP="$STATE_DIR/map"
+RESTORED="$STATE_DIR/restored"
+# Longest wait for resurrect after the tmux server starts. Claude panes
+# resume during the restore, which takes a while with many sessions.
+RESTORE_TIMEOUT=90
+
+dry_run=
+case "${1:-}" in
+  -n) dry_run=1 ;;
+  "") ;;
+  *) echo "usage: ${0##*/} [-n]" >&2; exit 2 ;;
+esac
+
+if [ ! -s "$MAP" ]; then
+  echo "${0##*/}: no saved windows in $MAP" >&2
+  exit 1
+fi
+
+# After a reboot there is no tmux server. A detached session keeps the new
+# server alive while continuum restores; resurrect deletes that session "0"
+# because it restores from scratch.
+if ! tmux list-sessions >/dev/null 2>&1; then
+  if [ -n "$dry_run" ]; then
+    echo "tmux isn't running; without -n this starts it and waits for the restore"
+  else
+    echo "starting tmux; continuum restores the saved sessions"
+    TMUX='' tmux new-session -d
+  fi
+fi
+
+# Resurrect touches $RESTORED when it finishes. Waiting only makes sense while
+# the server is young; an older server finished restoring, or never will.
+wait_for_restore() {
+  local start deadline
+  start=$(tmux display-message -p '#{start_time}' 2>/dev/null) || return 0
+  deadline=$((start + RESTORE_TIMEOUT))
+  while ! { [ -f "$RESTORED" ] && [ "$(stat -f %m "$RESTORED")" -ge "$start" ]; }; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+}
+[ -n "$dry_run" ] || wait_for_restore
+
+# A terminal is at a prompt when its foreground process group holds only a shell.
+at_prompt() {
+  ps -t "$1" -o stat=,comm= 2>/dev/null | awk '
+    $1 ~ /\+/ {
+      fg++
+      cmd = $2; sub(/^-/, "", cmd); sub(/.*\//, "", cmd)
+      if (cmd !~ /^(zsh|bash|fish)$/) other++
+    }
+    END { exit !(fg > 0 && other == 0) }'
+}
+
+type_into() {
+  osascript - "$1" "$2" <<'EOF' >/dev/null
+on run argv
+  tell application "Ghostty"
+    set t to terminal id (item 1 of argv)
+    -- input text pastes; zsh's bracketed paste would swallow a newline
+    input text (item 2 of argv) to t
+    send key "enter" to t
+  end tell
+end run
+EOF
+}
+
+if ! live=$("$HELPER" terminals); then
+  echo "${0##*/}: couldn't list Ghostty terminals; is Ghostty running?" >&2
+  exit 1
+fi
+
+# Not a tty, or a tmux pane, when run from inside tmux; neither matches a
+# Ghostty terminal, so there is no self window to handle.
+self_tty=$(tty 2>/dev/null || true)
+self_session=
+
+while IFS=$'\t' read -r uuid tty session; do
+  [ -n "$session" ] || continue
+  if ! tmux has-session -t "=$session" 2>/dev/null; then
+    printf '  %-24s skipped: session not restored\n' "$session"
+  elif [ "$tty" = "$self_tty" ]; then
+    self_session=$session
+  elif ! at_prompt "$tty"; then
+    printf '  %-24s skipped: %s is busy\n' "$session" "${tty#/dev/}"
+  elif [ -n "$dry_run" ]; then
+    printf '  %-24s would attach in %s\n' "$session" "${tty#/dev/}"
+  elif type_into "$uuid" "tat $(printf '%q' "$session")"; then
+    printf '  %-24s attached in %s\n' "$session" "${tty#/dev/}"
+  else
+    printf '  %-24s failed: Ghostty rejected the input for %s\n' "$session" "${tty#/dev/}"
+  fi
+done < <(
+  # Saved session for each live terminal, with the tty it has now.
+  LIVE="$live" awk -F'\t' -v OFS='\t' '
+    BEGIN {
+      n = split(ENVIRON["LIVE"], rows, "\n")
+      for (i = 1; i <= n; i++) if (split(rows[i], f, "\t") == 2) tty_of[f[1]] = f[2]
+    }
+    $1 in tty_of { print $1, tty_of[$1], $3 }' "$MAP"
+)
+
+# This window last, since this script was running in it.
+if [ -n "$self_session" ]; then
+  if [ -n "$dry_run" ]; then
+    printf '  %-24s would attach in this window\n' "$self_session"
+  else
+    exec tat "$self_session"
+  fi
+fi
