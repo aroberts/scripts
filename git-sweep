@@ -12,7 +12,7 @@ Usage: git sweep [options]
 
 Delete local branches whose changes have landed on origin's default branch,
 whether by merge, rebase-merge, or squash-merge. When origin is on GitHub (via
-gh) or on a Gitea server tea is logged in to, a branch whose remote branch is
+gh) or on a Gitea server gt is logged in to, a branch whose remote branch is
 gone has also landed if a PR merged into the default branch contains its tip.
 Branches whose remote branch is gone but whose changes can't be found are
 listed and kept.
@@ -72,24 +72,32 @@ parse_remote() {
   [ -n "$host" ] && [ -n "$slug" ]
 }
 
-# Prints the name of the tea login whose URL or SSH host is $1, if any.
-tea_login() {
-  tea logins list -o json | jq -r --arg h "$1" '.[]
-    | select((.url | sub("^[a-z]+://"; "") | sub("[:/].*"; "")) == $h or .ssh_host == $h)
-    | .name' | head -n 1
+# Prints the URL of the gt instance whose URL or SSH host is $1, if any.
+gt_instance() {
+  local url url_host ssh_host
+  while read -r url <&3; do
+    url_host=${url#*://}
+    url_host=${url_host%%[:/]*}
+    ssh_host=$(gt config get ssh_host --host "$url")
+    ssh_host=${ssh_host%%:*}
+    if [ "$1" = "$url_host" ] || [ "$1" = "$ssh_host" ]; then
+      echo "$url"
+      return
+    fi
+  done 3< <(gt auth status --json host --jq '.[].host')
 }
 
 # Prints the body of a Gitea API GET of path $1. Returns 0 on 200, 2 on 404,
 # and 1 with a warning otherwise.
 gitea_get() {
   local headers status
-  headers=$(tea api -i -o "$tmpdir/body" --login "$login" "$1" 2>&1 >/dev/null) || true
+  headers=$(gt api "$1" -i --host "$instance" 2>&1 >"$tmpdir/body") || true
   status=${headers%%$'\n'*}
   case "$status" in
     *" 200 "*) cat "$tmpdir/body" ;;
     *" 404 "*) return 2 ;;
     *)
-      warn "tea api $1: ${status:-no response}"
+      warn "gt api $1: ${status:-no response}"
       return 1
       ;;
   esac
@@ -220,7 +228,7 @@ main() {
   url=$(git remote get-url "$remote" 2>/dev/null) || die "no remote named $remote"
 
   # forge checks run before anything is fetched or deleted. A host that is
-  # neither github.com nor a tea login gets no PR check.
+  # neither github.com nor a gt instance gets no PR check.
   forge=""
   if [ -n "$forge_check" ] && parse_remote "$url"; then
     if [ "$host" = github.com ]; then
@@ -229,13 +237,13 @@ main() {
       gh auth status --hostname github.com >/dev/null 2>&1 ||
         die "the PR check on GitHub needs gh logged in (gh auth login, or --no-forge to skip it)"
       forge="github"
-    elif command -v tea >/dev/null && command -v jq >/dev/null; then
-      login=$(tea_login "$host")
-      if [ -n "$login" ]; then
+    elif command -v gt >/dev/null && command -v jq >/dev/null; then
+      instance=$(gt_instance "$host")
+      if [ -n "$instance" ]; then
         tmpdir=$(mktemp -d)
         trap 'rm -rf "$tmpdir"' EXIT
         gitea_get /user >/dev/null ||
-          die "the PR check on Gitea can't reach $host as tea login $login (--no-forge to skip it)"
+          die "the PR check on Gitea can't reach $instance with gt (--no-forge to skip it)"
         forge="gitea"
       fi
     fi
