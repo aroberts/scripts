@@ -1,0 +1,13 @@
+#!/bin/bash
+# Create a Gitea repo named after the current git repo and add it as origin.
+# Extra args are passed to `gt repo create` (e.g. --private, --org ORG).
+set -euo pipefail
+
+die() { echo "git-gt-create: $*" >&2; exit 1; }
+
+toplevel=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git repo"
+[ -z "$(git -C "$toplevel" remote)" ] || die "repo already has remotes: $(git -C "$toplevel" remote | xargs)"
+
+gt repo create "$(basename "$toplevel")" --source "$toplevel" "$@" || die "gt repo create failed"
+
+echo "origin -> $(git -C "$toplevel" remote get-url origin)"
